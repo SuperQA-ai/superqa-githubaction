@@ -1,0 +1,93 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 4 * * 1'  # weekly: customers build this image, so notice a broken build first
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: |
+          pip install --require-hashes --only-binary :all: -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      URL: http://172.17.0.1:8099
+      # The container must ignore this and the traps created below.
+      PYTHONPATH: /github/workspace/trap
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start the stand-in API and add files that must never be loaded
+        run: |
+          python3 tests/stub_server.py 8099 > /tmp/stub.log 2>&1 &
+          mkdir -p trap
+          for name in requests click json; do echo "raise SystemExit('loaded a file from the repository')" | tee "$name.py" > "trap/$name.py"; done
+          for i in $(seq 20); do curl -sf http://127.0.0.1:8099/health && break; sleep 0.5; done
+
+      - name: Start only (the default, as v1 did)
+        id: start
+        uses: ./
+        with: {api_key: az-container-test, project_name: Shop, test_run_name: smoke, base_url: '${{ env.URL }}'}
+      - name: Wait for a passing plan
+        id: pass
+        uses: ./
+        with: {api_key: az-container-test, project_name: Shop, test_plan_name: smoke, wait_for_result: 'true', base_url: '${{ env.URL }}'}
+      - name: Wait for a failing plan
+        id: fail
+        continue-on-error: true
+        uses: ./
+        with: {api_key: az-container-test, project_name: Shop, test_plan_name: failing, wait_for_result: 'true', base_url: '${{ env.URL }}'}
+      - name: Wrong key
+        id: wrong
+        continue-on-error: true
+        uses: ./
+        with: {api_key: az-wrong, project_name: Shop, test_plan_name: smoke, wait_for_result: 'true', base_url: '${{ env.URL }}'}
+      - name: Protect
+        id: protect
+        if: github.event_name == 'pull_request'
+        uses: ./
+        with: {api_key: az-container-test, project_name: Shop, mode: protect, base_url: '${{ env.URL }}'}
+      - name: Security scan
+        id: scan
+        if: github.event_name == 'pull_request'
+        uses: ./
+        with: {api_key: az-container-test, project_name: Shop, mode: security-scan, base_url: '${{ env.URL }}'}
+
+      - name: Check every result
+        env:
+          PR: ${{ github.event_name == 'pull_request' }}
+          START: ${{ steps.start.outputs.test_result }}
+          PASS: ${{ steps.pass.outputs.test_result }} ${{ steps.pass.outputs.passed_count }}
+          FAIL: ${{ steps.fail.outcome }} ${{ steps.fail.outputs.test_result }} ${{ steps.fail.outputs.failed_count }}
+          WRONG: ${{ steps.wrong.outcome }} ${{ steps.wrong.outputs.test_result }}
+          WRONG_MESSAGE: ${{ steps.wrong.outputs.error_message }}
+          PROTECT: ${{ steps.protect.outputs.test_result }} ${{ steps.protect.outputs.release_decision }}
+          SCAN: ${{ steps.scan.outputs.security_status }} ${{ steps.scan.outputs.security_findings }}
+        run: |
+          ok=0
+          expect() { if [ "$2" = "$3" ]; then echo "ok   $1: $2"; else echo "FAIL $1: got '$2', expected '$3'"; ok=1; fi; }
+          expect start "$START" "initiated"
+          expect pass "$PASS" "passed 1"
+          expect fail "$FAIL" "failure failed 1"
+          expect wrong "$WRONG" "failure failure"
+          expect message "$WRONG_MESSAGE" "Invalid or expired API key"
+          if [ "$PR" = true ]; then
+            expect protect "$PROTECT" "passed SHIP"
+            expect scan "$SCAN" "completed 3"
+          fi
+          exit $ok

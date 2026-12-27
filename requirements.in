@@ -1,0 +1,4 @@
+requests>=2.32
+click>=8
+rich>=13
+pydantic>=2
